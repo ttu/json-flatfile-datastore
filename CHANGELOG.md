@@ -1,6 +1,7 @@
 # Changelog
 
 ### [Unreleased]
+* ADDED: `DataStore` constructor accepting an `IJsonStorage` implementation, enabling use in Blazor WebAssembly with the browser local storage as the backing store. Storage-backed stores commit inline without a background thread. `InMemoryJsonStorage` is included as a built-in in-memory implementation.
 
 
 ### [2.4.3] - 2026-08-22
