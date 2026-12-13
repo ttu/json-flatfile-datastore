@@ -15,6 +15,15 @@ namespace JsonFlatFileDataStore;
 public class DataStore : IDataStore
 {
     private readonly string _filePath;
+    private readonly IJsonStorage _storage;
+    private readonly bool _useBackgroundCommitThread;
+    private readonly object _inlineCommitLock = new object();
+
+    // Stack (one entry per in-progress inline commit on the current thread, guarded by
+    // _inlineCommitLock) recording whether a nested commit completed during that commit.
+    // Entries are only touched while holding _inlineCommitLock; the Monitor is reentrant,
+    // so a nested commit on the same thread pushes another entry instead of blocking.
+    private readonly List<bool> _inlineCommitNestedWriteStack = new List<bool>();
     private readonly string _keyProperty;
     private readonly bool _reloadBeforeGetCollection;
     private readonly Func<JObject, string> _toJsonFunc;
@@ -34,8 +43,39 @@ public class DataStore : IDataStore
 
     public DataStore(string path, bool useLowerCamelCase = true, string keyProperty = null, bool reloadBeforeGetCollection = false,
         string encryptionKey = null, bool minifyJson = false)
+        : this(path, null, useLowerCamelCase, keyProperty, reloadBeforeGetCollection, encryptionKey, minifyJson, useBackgroundCommitThread: true)
+    {
+    }
+
+    /// <summary>
+    /// Create a data store backed by a custom storage, for example the browser's
+    /// local storage in Blazor WebAssembly.
+    /// </summary>
+    /// <remarks>
+    /// Unlike the file-based constructor, no background thread is started: commits
+    /// run inline on the caller's thread. This is required in single-threaded
+    /// environments such as Blazor WebAssembly, where a dedicated thread is not
+    /// available and blocking while waiting for one would deadlock. The storage
+    /// must therefore complete its reads and writes synchronously.
+    /// </remarks>
+    /// <param name="storage">Storage for the JSON document</param>
+    /// <param name="useLowerCamelCase">Use lower camel case for property and collection names</param>
+    /// <param name="keyProperty">Name of the key property, defaults to "id" or "Id" depending on casing</param>
+    /// <param name="reloadBeforeGetCollection">Re-read the storage before reading a collection or item</param>
+    /// <param name="encryptionKey">Optional key for encrypting the stored JSON</param>
+    /// <param name="minifyJson">Minify the stored JSON</param>
+    public DataStore(IJsonStorage storage, bool useLowerCamelCase = true, string keyProperty = null, bool reloadBeforeGetCollection = false,
+        string encryptionKey = null, bool minifyJson = false)
+        : this(null, storage ?? throw new ArgumentNullException(nameof(storage)), useLowerCamelCase, keyProperty, reloadBeforeGetCollection, encryptionKey, minifyJson, useBackgroundCommitThread: false)
+    {
+    }
+
+    private DataStore(string path, IJsonStorage storage, bool useLowerCamelCase, string keyProperty, bool reloadBeforeGetCollection,
+        string encryptionKey, bool minifyJson, bool useBackgroundCommitThread)
     {
         _filePath = path;
+        _storage = storage;
+        _useBackgroundCommitThread = useBackgroundCommitThread;
 
         var useEncryption = !string.IsNullOrWhiteSpace(encryptionKey);
         var usedFormatting = minifyJson || useEncryption ? Formatting.None : Formatting.Indented;
@@ -70,41 +110,53 @@ public class DataStore : IDataStore
             _decryptJson = (json => json);
         }
 
-        _jsonData = GetJsonObjectFromFile();
+        _jsonData = GetJsonObjectFromStorage();
 
-        // Run updates on a dedicated background thread and use BlockingCollection to prevent multiple updates to run simultaneously.
-        // The handler blocks on Take() for the whole lifetime of the store, so it must not sit on a thread pool thread: a process
-        // holding several stores would then permanently occupy that many pool threads and starve every other continuation.
-        var commitHandlerThread = new Thread(() =>
+        if (_useBackgroundCommitThread)
         {
-            try
+            // Run updates on a dedicated background thread and use BlockingCollection to prevent multiple updates to run simultaneously.
+            // The handler blocks on Take() for the whole lifetime of the store, so it must not sit on a thread pool thread: a process
+            // holding several stores would then permanently occupy that many pool threads and starve every other continuation.
+            // Storage-backed stores skip this thread and commit inline instead, see CommitInline.
+            var commitHandlerThread = new Thread(() =>
             {
-                CommitActionHandler.HandleStoreCommitActions(_cts.Token,
-                    _updates,
-                    executionState => _executingJsonUpdate = executionState,
-                    jsonText =>
-                    {
-                        lock (_jsonData)
+                try
+                {
+                    CommitActionHandler.HandleStoreCommitActions(_cts.Token,
+                        _updates,
+                        executionState => _executingJsonUpdate = executionState,
+                        jsonText =>
                         {
-                            _jsonData = JObject.Parse(jsonText);
-                        }
+                            // Publish the updated cache only after the write succeeds, so a
+                            // rejected write does not leave the unpersisted value readable
+                            // via GetItem or included in a later successful write.
+                            var written = WriteJsonText(jsonText);
 
-                        return FileAccess.WriteJsonToFile(_filePath, _encryptJson, jsonText);
-                    },
-                    GetJsonTextFromFile);
-            }
-            catch
+                            if (written)
+                            {
+                                lock (_jsonData)
+                                {
+                                    _jsonData = JObject.Parse(jsonText);
+                                }
+                            }
+
+                            return written;
+                        },
+                        ReadJsonText);
+                }
+                catch
+                {
+                    // Keeps the previous Task.Run semantics, where an exception escaping the handler
+                    // ended the loop as an unobserved task exception instead of tearing down the process.
+                }
+            })
             {
-                // Keeps the previous Task.Run semantics, where an exception escaping the handler
-                // ended the loop as an unobserved task exception instead of tearing down the process.
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "JsonFlatFileDataStore commit handler"
-        };
+                IsBackground = true,
+                Name = "JsonFlatFileDataStore commit handler"
+            };
 
-        commitHandlerThread.Start();
+            commitHandlerThread.Start();
+        }
     }
 
     public void Dispose()
@@ -129,14 +181,14 @@ public class DataStore : IDataStore
             _jsonData = JObject.Parse(jsonData);
         }
 
-        FileAccess.WriteJsonToFile(_filePath, _encryptJson, jsonData);
+        WriteJsonText(jsonData);
     }
 
     public void Reload()
     {
         lock (_jsonData)
         {
-            _jsonData = GetJsonObjectFromFile();
+            _jsonData = GetJsonObjectFromStorage();
         }
     }
 
@@ -145,7 +197,7 @@ public class DataStore : IDataStore
         if (_reloadBeforeGetCollection)
         {
             // This might be a bad idea especially if the file is in use, as this can take a long time
-            _jsonData = GetJsonObjectFromFile();
+            _jsonData = GetJsonObjectFromStorage();
         }
 
         var convertedKey = _convertPathToCorrectCamelCase(key);
@@ -170,7 +222,7 @@ public class DataStore : IDataStore
         if (_reloadBeforeGetCollection)
         {
             // This might be a bad idea especially if the file is in use, as this can take a long time
-            _jsonData = GetJsonObjectFromFile();
+            _jsonData = GetJsonObjectFromStorage();
         }
 
         var convertedKey = _convertPathToCorrectCamelCase(key);
@@ -191,13 +243,13 @@ public class DataStore : IDataStore
     {
         var convertedKey = _convertPathToCorrectCamelCase(key);
 
-        (bool, JObject) UpdateAction()
+        (bool, JObject) UpdateAction(JObject currentJson)
         {
-            if (_jsonData[convertedKey] != null)
-                return (false, _jsonData);
+            if (currentJson[convertedKey] != null)
+                return (false, currentJson);
 
-            _jsonData[convertedKey] = JToken.FromObject(item);
-            return (true, _jsonData);
+            currentJson[convertedKey] = JToken.FromObject(item);
+            return (true, currentJson);
         }
 
         return CommitItem(UpdateAction, isAsync);
@@ -211,13 +263,13 @@ public class DataStore : IDataStore
     {
         var convertedKey = _convertPathToCorrectCamelCase(key);
 
-        (bool, JObject) UpdateAction()
+        (bool, JObject) UpdateAction(JObject currentJson)
         {
-            if (_jsonData[convertedKey] == null && upsert == false)
-                return (false, _jsonData);
+            if (currentJson[convertedKey] == null && upsert == false)
+                return (false, currentJson);
 
-            _jsonData[convertedKey] = JToken.FromObject(item);
-            return (true, _jsonData);
+            currentJson[convertedKey] = JToken.FromObject(item);
+            return (true, currentJson);
         }
 
         return CommitItem(UpdateAction, isAsync);
@@ -231,24 +283,24 @@ public class DataStore : IDataStore
     {
         var convertedKey = _convertPathToCorrectCamelCase(key);
 
-        (bool, JObject) UpdateAction()
+        (bool, JObject) UpdateAction(JObject currentJson)
         {
-            if (_jsonData[convertedKey] == null)
-                return (false, _jsonData);
+            if (currentJson[convertedKey] == null)
+                return (false, currentJson);
 
-            var toUpdate = SingleDynamicItemReadConverter(_jsonData[convertedKey]);
+            var toUpdate = SingleDynamicItemReadConverter(currentJson[convertedKey]);
 
             if (ObjectExtensions.IsReferenceType(item) && ObjectExtensions.IsReferenceType(toUpdate))
             {
                 ObjectExtensions.CopyProperties(item, toUpdate);
-                _jsonData[convertedKey] = JToken.FromObject(toUpdate);
+                currentJson[convertedKey] = JToken.FromObject(toUpdate);
             }
             else
             {
-                _jsonData[convertedKey] = JToken.FromObject(item);
+                currentJson[convertedKey] = JToken.FromObject(item);
             }
 
-            return (true, _jsonData);
+            return (true, currentJson);
         }
 
         return CommitItem(UpdateAction, isAsync);
@@ -262,10 +314,10 @@ public class DataStore : IDataStore
     {
         var convertedKey = _convertPathToCorrectCamelCase(key);
 
-        (bool, JObject) UpdateAction()
+        (bool, JObject) UpdateAction(JObject currentJson)
         {
-            var result = _jsonData.Remove(convertedKey);
-            return (result, _jsonData);
+            var result = currentJson.Remove(convertedKey);
+            return (result, currentJson);
         }
 
         return CommitItem(UpdateAction, isAsync);
@@ -336,7 +388,7 @@ public class DataStore : IDataStore
                 if (_reloadBeforeGetCollection)
                 {
                     // This might be a bad idea especially if the file is in use, as this can take a long time
-                    _jsonData = GetJsonObjectFromFile();
+                    _jsonData = GetJsonObjectFromStorage();
                 }
 
                 // Match case-insensitively: in camelCase mode the lookup path is camelCased
@@ -359,13 +411,16 @@ public class DataStore : IDataStore
             createNewInstance);
     }
 
-    private async Task<bool> CommitItem(Func<(bool, JObject)> commitOperation, bool isOperationAsync)
+    private async Task<bool> CommitItem(Func<JObject, (bool, JObject)> commitOperation, bool isOperationAsync)
     {
         var commitAction = new CommitAction();
 
         commitAction.HandleAction = (currentJson =>
         {
-            var (success, newJson) = commitOperation();
+            // Operate on the document supplied by the commit handler (read fresh from
+            // storage), not the cached _jsonData, so fields changed outside the store
+            // since it was loaded are preserved instead of being overwritten.
+            var (success, newJson) = commitOperation(currentJson);
             return success ? (true, _toJsonFunc(newJson)) : (false, string.Empty);
         });
 
@@ -416,6 +471,9 @@ public class DataStore : IDataStore
 
     private async Task<bool> InnerCommit(bool isOperationAsync, CommitAction commitAction)
     {
+        if (!_useBackgroundCommitThread)
+            return CommitInline(commitAction);
+
         bool waitFlag = true;
         bool actionSuccess = false;
         Exception actionException = null;
@@ -443,6 +501,193 @@ public class DataStore : IDataStore
         return actionSuccess;
     }
 
+    // Storage-backed stores have no background commit thread, so a commit is applied
+    // immediately on the caller's thread. This is what makes the synchronous APIs
+    // usable in single-threaded Blazor WebAssembly, where blocking while waiting for
+    // a background thread (which cannot exist there) would deadlock. The lock keeps
+    // commits serialized when the store is used from multiple threads.
+    private bool CommitInline(CommitAction commitAction)
+    {
+        lock (_inlineCommitLock)
+        {
+            _inlineCommitNestedWriteStack.Add(false);
+            var frameIndex = _inlineCommitNestedWriteStack.Count - 1;
+
+            try
+            {
+                string jsonText;
+
+                try
+                {
+                    jsonText = ReadJsonText();
+                }
+                catch
+                {
+                    // A storage that cannot be read or initialized (for example its
+                    // value was removed and the "{}" initialization write fails)
+                    // fails the commit as false instead of faulting the caller,
+                    // matching a failed regular write. Construction-time reads are
+                    // not caught here, so initialization failure there still throws.
+                    return false;
+                }
+
+                try
+                {
+                    var (actionSuccess, updatedJson) = commitAction.HandleAction(JObject.Parse(jsonText));
+
+                    if (!actionSuccess)
+                    {
+                        // Resync the in-memory copy from storage, discarding any partial
+                        // in-place mutation the failed action may have made to it. If a
+                        // nested commit completed during the action, storage holds that
+                        // successful nested write, so resync from there rather than from
+                        // the pre-action snapshot.
+                        var resyncJson = NestedWriteCompleted(frameIndex) ? TryReadJsonText() ?? jsonText : jsonText;
+
+                        RestoreJsonData(resyncJson, jsonText);
+
+                        return false;
+                    }
+
+                    var finalJson = updatedJson;
+                    string nestedJsonText = null;
+
+                    if (NestedWriteCompleted(frameIndex))
+                    {
+                        // A nested commit (e.g. started from a collection predicate during
+                        // HandleAction) already wrote to storage based on the pre-action
+                        // snapshot. Merge the fields it changed into this commit's document
+                        // instead of overwriting them, so a nested write that returned
+                        // true is not lost when the outer write lands.
+                        nestedJsonText = TryReadJsonText();
+
+                        if (nestedJsonText != null)
+                            finalJson = MergeNestedInlineChanges(jsonText, nestedJsonText, updatedJson);
+                    }
+
+                    if (!WriteJsonText(finalJson))
+                    {
+                        // The write was rejected: do not publish the updated cache.
+                        // Restore it to what is actually stored (the nested result if a
+                        // nested commit landed, otherwise the pre-action document), so
+                        // GetItem cannot return the rejected value and a later successful
+                        // write cannot persist it without a retry.
+                        RestoreJsonData(nestedJsonText ?? jsonText, jsonText);
+
+                        return false;
+                    }
+
+                    lock (_jsonData)
+                    {
+                        _jsonData = JObject.Parse(finalJson);
+                    }
+
+                    if (frameIndex > 0)
+                        _inlineCommitNestedWriteStack[frameIndex - 1] = true;
+
+                    return true;
+                }
+                catch
+                {
+                    var resyncJson = NestedWriteCompleted(frameIndex) ? TryReadJsonText() ?? jsonText : jsonText;
+
+                    RestoreJsonData(resyncJson, jsonText);
+
+                    throw;
+                }
+            }
+            finally
+            {
+                _inlineCommitNestedWriteStack.RemoveAt(frameIndex);
+            }
+        }
+    }
+
+    private void RestoreJsonData(string jsonText, string fallbackJsonText)
+    {
+        lock (_jsonData)
+        {
+            try
+            {
+                _jsonData = JObject.Parse(jsonText);
+            }
+            catch
+            {
+                _jsonData = JObject.Parse(fallbackJsonText);
+            }
+        }
+    }
+
+    private bool NestedWriteCompleted(int frameIndex)
+        => frameIndex >= 0 && frameIndex < _inlineCommitNestedWriteStack.Count
+           && _inlineCommitNestedWriteStack[frameIndex];
+
+    private string TryReadJsonText()
+    {
+        try
+        {
+            return ReadJsonText();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // Three-way merge by top-level property: take every property the nested commit
+    // changed relative to the pre-action snapshot (baseline) into the outer commit's
+    // document, unless the outer commit changed the same property, in which case the
+    // outer change wins. Properties the nested commit deleted are removed likewise.
+    private string MergeNestedInlineChanges(string baselineJson, string nestedJson, string updatedJson)
+    {
+        try
+        {
+            var baseline = JObject.Parse(baselineJson);
+            var nested = JObject.Parse(nestedJson);
+            var merged = JObject.Parse(updatedJson);
+
+            foreach (var nestedProperty in nested.Properties())
+            {
+                var baselineProperty = baseline.Property(nestedProperty.Name, StringComparison.OrdinalIgnoreCase);
+
+                if (baselineProperty != null && JToken.DeepEquals(baselineProperty.Value, nestedProperty.Value))
+                    continue;
+
+                var mergedProperty = merged.Property(nestedProperty.Name, StringComparison.OrdinalIgnoreCase);
+                var outerChanged = baselineProperty == null
+                    ? mergedProperty != null
+                    : mergedProperty == null || !JToken.DeepEquals(baselineProperty.Value, mergedProperty.Value);
+
+                if (outerChanged)
+                    continue;
+
+                if (mergedProperty != null)
+                    mergedProperty.Value = nestedProperty.Value.DeepClone();
+                else
+                    merged[nestedProperty.Name] = nestedProperty.Value.DeepClone();
+            }
+
+            foreach (var baselineProperty in baseline.Properties())
+            {
+                if (nested.Property(baselineProperty.Name, StringComparison.OrdinalIgnoreCase) != null)
+                    continue;
+
+                // The nested commit deleted this property; honour the deletion unless
+                // the outer commit changed the same property.
+                var mergedProperty = merged.Property(baselineProperty.Name, StringComparison.OrdinalIgnoreCase);
+
+                if (mergedProperty != null && JToken.DeepEquals(baselineProperty.Value, mergedProperty.Value))
+                    mergedProperty.Remove();
+            }
+
+            return _toJsonFunc(merged);
+        }
+        catch
+        {
+            return updatedJson;
+        }
+    }
+
     private dynamic SingleDynamicItemReadConverter(JToken e)
     {
         switch (e)
@@ -464,19 +709,58 @@ public class DataStore : IDataStore
         }
     }
 
-    private string GetJsonTextFromFile() => FileAccess.ReadJsonFromFile(_filePath, _encryptJson, _decryptJson);
-
-    private JObject GetJsonObjectFromFile()
+    private string ReadJsonText()
     {
-        // The writer is non-atomic (File.WriteAllText truncates then writes), so a concurrent
-        // reader can observe a partially-written file and JObject.Parse will throw. Retry briefly —
+        if (_storage == null)
+            return FileAccess.ReadJsonFromFile(_filePath, _encryptJson, _decryptJson);
+
+        var storedJson = _storage.Read();
+
+        if (string.IsNullOrWhiteSpace(storedJson))
+        {
+            // Like a missing file, a missing value initializes an empty document.
+            // A failed initialization write is a clear failure: at construction time
+            // it throws out of the constructor, and during an inline commit
+            // CommitInline turns it into a false result instead of faulting.
+            if (!_storage.Write(_encryptJson("{}")))
+                throw new InvalidOperationException("Failed to initialize the JSON storage with an empty document.");
+
+            return "{}";
+        }
+
+        return _decryptJson(storedJson);
+    }
+
+    private bool WriteJsonText(string jsonText)
+    {
+        if (_storage == null)
+            return FileAccess.WriteJsonToFile(_filePath, _encryptJson, jsonText);
+
+        try
+        {
+            return _storage.Write(_encryptJson(jsonText));
+        }
+        catch (Exception)
+        {
+            // Mirror FileAccess.WriteJsonToFile, which reports a failed write as
+            // false instead of throwing. A storage can throw for example when the
+            // browser local storage quota is exceeded.
+            return false;
+        }
+    }
+
+    private JObject GetJsonObjectFromStorage()
+    {
+        // The file writer is non-atomic (File.WriteAllText truncates then writes), so a concurrent
+        // reader can observe a partially-written file and JObject.Parse will throw. Retry briefly -
         // the writer finishes in milliseconds. Cannot use a temp-file-then-rename strategy because
-        // users may have permission for the data file only.
-        const int maxAttempts = 50;
+        // users may have permission for the data file only. Custom storages are written atomically
+        // as a single value, so no retry (and no Thread.Sleep) is needed for them.
+        var maxAttempts = _storage == null ? 50 : 1;
         const int delayMs = 20;
         for (var attempt = 0; ; attempt++)
         {
-            var jsonText = GetJsonTextFromFile();
+            var jsonText = ReadJsonText();
             try
             {
                 return JObject.Parse(jsonText);

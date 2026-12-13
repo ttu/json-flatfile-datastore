@@ -555,9 +555,62 @@ var secretKey = "Key used for encryption";
 var store = new DataStore(newFilePath, encryptionKey: secretKey);
 ```
 
+## Blazor WebAssembly (Browser Local Storage)
+
+The file-based store cannot persist data in Blazor WebAssembly: the browser file system is in-memory only and resets on reload, and the background commit thread is not available in single-threaded WebAssembly. For client-side apps, pass a custom `IJsonStorage` implementation to the `DataStore` constructor instead of a file path. The whole JSON document is then stored as a single value, for example under one `localStorage` key, and stays available after a page reload.
+
+Internally the storage-backed store does not start a background thread: commits run inline on the caller's thread, so both the synchronous and the asynchronous APIs complete without blocking on a thread that cannot exist in the browser. The storage must still complete reads and writes synchronously, so use synchronous JavaScript interop (`IJSInProcessRuntime`) rather than blocking on the asynchronous `IJSRuntime` calls, which would deadlock in single-threaded WebAssembly.
+
+```csharp
+using JsonFlatFileDataStore;
+using Microsoft.JSInterop;
+
+// Adapts the browser local storage to IJsonStorage. Synchronous JS interop is
+// only available in a Blazor WebAssembly app, not during server-side prerendering.
+public class BrowserLocalStorage : IJsonStorage
+{
+    private readonly IJSInProcessRuntime _js;
+    private readonly string _key;
+
+    public BrowserLocalStorage(IJSRuntime jsRuntime, string key = "json-flatfile-datastore")
+    {
+        _js = (IJSInProcessRuntime)jsRuntime;
+        _key = key;
+    }
+
+    // Returns null when the key has not been stored yet, which the data store
+    // treats like a new file and initializes with an empty JSON object.
+    public string Read() => _js.Invoke<string>("localStorage.getItem", _key);
+
+    public bool Write(string json)
+    {
+        _js.InvokeVoid("localStorage.setItem", _key, json);
+        return true;
+    }
+}
+```
+
+```csharp
+// Program.cs
+builder.Services.AddSingleton<IJsonStorage, BrowserLocalStorage>();
+builder.Services.AddSingleton<IDataStore>(sp => new DataStore(sp.GetRequiredService<IJsonStorage>()));
+
+// Component or service: use the store like any other DataStore instance
+var collection = store.GetCollection<Employee>();
+await collection.InsertOneAsync(new Employee { Id = 1, Name = "John", Age = 46 });
+```
+
+Notes and limitations:
+
+* `localStorage` is scoped per origin (scheme, host and port), is synchronous, and is limited to roughly 5 MB per origin in most browsers. It is suitable for small documents only.
+* Data in `localStorage` is plain text and readable by any script running on the origin. Do not store secrets in it. The `encryptionKey` constructor parameter relies on legacy cryptography APIs that are not available in Blazor WebAssembly, so do not use it in the browser.
+* Keep a single `DataStore` instance per storage key, registered as a singleton as in the example. Multiple instances or browser tabs writing to the same key do not synchronize their in-memory state; use `Reload()` or the `reloadBeforeGetCollection` constructor parameter to re-read the storage, as described in the lifecycle section below.
+* If a write fails, for example because the `localStorage` quota is exceeded, the write operation returns `false` instead of throwing.
+* For session-only data or tests, `InMemoryJsonStorage` implements the same interface without persistence.
+
 ## Data Store and Collection Lifecycle
 
-When the data store is created, it reads the JSON file into memory. The data store starts a new background thread that handles file access.
+When the data store is created, it reads the JSON file into memory. The data store starts a new background thread that handles file access. Stores created with an `IJsonStorage` (see "Blazor WebAssembly" above) read from that storage instead and run commits inline on the caller's thread, without a background thread.
 
 When the collection is created, it has a lazy reference to the data and will deserialize the JSON to objects when accessed for the first time.
 
