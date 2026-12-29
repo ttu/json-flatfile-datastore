@@ -201,4 +201,26 @@ public class JsonStorageTests
 
         Assert.Equal("Phil", store.GetCollection("user").AsQueryable().First().name);
     }
+
+    [Fact]
+    public void NestedInlineCommit_ThrowsInvalidOperationException()
+    {
+        var storage = new InMemoryJsonStorage();
+
+        using var store = new DataStore(storage);
+        var users = store.GetCollection<User>();
+        Assert.True(users.InsertOne(new User { Id = 1, Name = "Phil", Age = 40 }));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            users.UpdateOne(
+                e =>
+                {
+                    store.InsertItem("nested", 1);
+                    return e.Id == 1;
+                },
+                new User { Id = 1, Name = "Phillip", Age = 41 }));
+
+        Assert.Equal("Phil", users.AsQueryable().Single(e => e.Id == 1).Name);
+        Assert.Throws<KeyNotFoundException>(() => store.GetItem<int>("nested"));
+    }
 }

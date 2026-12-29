@@ -19,11 +19,7 @@ public class DataStore : IDataStore
     private readonly bool _useBackgroundCommitThread;
     private readonly object _inlineCommitLock = new object();
 
-    // Stack (one entry per in-progress inline commit on the current thread, guarded by
-    // _inlineCommitLock) recording whether a nested commit completed during that commit.
-    // Entries are only touched while holding _inlineCommitLock; the Monitor is reentrant,
-    // so a nested commit on the same thread pushes another entry instead of blocking.
-    private readonly List<bool> _inlineCommitNestedWriteStack = new List<bool>();
+    private bool _inlineCommitInProgress;
     private readonly string _keyProperty;
     private readonly bool _reloadBeforeGetCollection;
     private readonly Func<JObject, string> _toJsonFunc;
@@ -510,8 +506,10 @@ public class DataStore : IDataStore
     {
         lock (_inlineCommitLock)
         {
-            _inlineCommitNestedWriteStack.Add(false);
-            var frameIndex = _inlineCommitNestedWriteStack.Count - 1;
+            if (_inlineCommitInProgress)
+                throw new InvalidOperationException("Nested writes during an active inline commit are not supported.");
+
+            _inlineCommitInProgress = true;
 
             try
             {
@@ -537,154 +535,47 @@ public class DataStore : IDataStore
 
                     if (!actionSuccess)
                     {
-                        // Resync the in-memory copy from storage, discarding any partial
-                        // in-place mutation the failed action may have made to it. If a
-                        // nested commit completed during the action, storage holds that
-                        // successful nested write, so resync from there rather than from
-                        // the pre-action snapshot.
-                        var resyncJson = NestedWriteCompleted(frameIndex) ? TryReadJsonText() ?? jsonText : jsonText;
-
-                        RestoreJsonData(resyncJson, jsonText);
+                        RestoreJsonData(jsonText);
 
                         return false;
                     }
 
-                    var finalJson = updatedJson;
-                    string nestedJsonText = null;
-
-                    if (NestedWriteCompleted(frameIndex))
-                    {
-                        // A nested commit (e.g. started from a collection predicate during
-                        // HandleAction) already wrote to storage based on the pre-action
-                        // snapshot. Merge the fields it changed into this commit's document
-                        // instead of overwriting them, so a nested write that returned
-                        // true is not lost when the outer write lands.
-                        nestedJsonText = TryReadJsonText();
-
-                        if (nestedJsonText != null)
-                            finalJson = MergeNestedInlineChanges(jsonText, nestedJsonText, updatedJson);
-                    }
-
-                    if (!WriteJsonText(finalJson))
+                    if (!WriteJsonText(updatedJson))
                     {
                         // The write was rejected: do not publish the updated cache.
-                        // Restore it to what is actually stored (the nested result if a
-                        // nested commit landed, otherwise the pre-action document), so
-                        // GetItem cannot return the rejected value and a later successful
-                        // write cannot persist it without a retry.
-                        RestoreJsonData(nestedJsonText ?? jsonText, jsonText);
+                        // Restore it to the pre-action document so GetItem cannot return
+                        // the rejected value and a later successful write cannot persist it.
+                        RestoreJsonData(jsonText);
 
                         return false;
                     }
 
                     lock (_jsonData)
                     {
-                        _jsonData = JObject.Parse(finalJson);
+                        _jsonData = JObject.Parse(updatedJson);
                     }
-
-                    if (frameIndex > 0)
-                        _inlineCommitNestedWriteStack[frameIndex - 1] = true;
 
                     return true;
                 }
                 catch
                 {
-                    var resyncJson = NestedWriteCompleted(frameIndex) ? TryReadJsonText() ?? jsonText : jsonText;
-
-                    RestoreJsonData(resyncJson, jsonText);
+                    RestoreJsonData(jsonText);
 
                     throw;
                 }
             }
             finally
             {
-                _inlineCommitNestedWriteStack.RemoveAt(frameIndex);
+                _inlineCommitInProgress = false;
             }
         }
     }
 
-    private void RestoreJsonData(string jsonText, string fallbackJsonText)
+    private void RestoreJsonData(string jsonText)
     {
         lock (_jsonData)
         {
-            try
-            {
-                _jsonData = JObject.Parse(jsonText);
-            }
-            catch
-            {
-                _jsonData = JObject.Parse(fallbackJsonText);
-            }
-        }
-    }
-
-    private bool NestedWriteCompleted(int frameIndex)
-        => frameIndex >= 0 && frameIndex < _inlineCommitNestedWriteStack.Count
-           && _inlineCommitNestedWriteStack[frameIndex];
-
-    private string TryReadJsonText()
-    {
-        try
-        {
-            return ReadJsonText();
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    // Three-way merge by top-level property: take every property the nested commit
-    // changed relative to the pre-action snapshot (baseline) into the outer commit's
-    // document, unless the outer commit changed the same property, in which case the
-    // outer change wins. Properties the nested commit deleted are removed likewise.
-    private string MergeNestedInlineChanges(string baselineJson, string nestedJson, string updatedJson)
-    {
-        try
-        {
-            var baseline = JObject.Parse(baselineJson);
-            var nested = JObject.Parse(nestedJson);
-            var merged = JObject.Parse(updatedJson);
-
-            foreach (var nestedProperty in nested.Properties())
-            {
-                var baselineProperty = baseline.Property(nestedProperty.Name, StringComparison.OrdinalIgnoreCase);
-
-                if (baselineProperty != null && JToken.DeepEquals(baselineProperty.Value, nestedProperty.Value))
-                    continue;
-
-                var mergedProperty = merged.Property(nestedProperty.Name, StringComparison.OrdinalIgnoreCase);
-                var outerChanged = baselineProperty == null
-                    ? mergedProperty != null
-                    : mergedProperty == null || !JToken.DeepEquals(baselineProperty.Value, mergedProperty.Value);
-
-                if (outerChanged)
-                    continue;
-
-                if (mergedProperty != null)
-                    mergedProperty.Value = nestedProperty.Value.DeepClone();
-                else
-                    merged[nestedProperty.Name] = nestedProperty.Value.DeepClone();
-            }
-
-            foreach (var baselineProperty in baseline.Properties())
-            {
-                if (nested.Property(baselineProperty.Name, StringComparison.OrdinalIgnoreCase) != null)
-                    continue;
-
-                // The nested commit deleted this property; honour the deletion unless
-                // the outer commit changed the same property.
-                var mergedProperty = merged.Property(baselineProperty.Name, StringComparison.OrdinalIgnoreCase);
-
-                if (mergedProperty != null && JToken.DeepEquals(baselineProperty.Value, mergedProperty.Value))
-                    mergedProperty.Remove();
-            }
-
-            return _toJsonFunc(merged);
-        }
-        catch
-        {
-            return updatedJson;
+            _jsonData = JObject.Parse(jsonText);
         }
     }
 
