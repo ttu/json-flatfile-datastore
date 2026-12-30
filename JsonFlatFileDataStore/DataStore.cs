@@ -172,12 +172,15 @@ public class DataStore : IDataStore
 
     public void UpdateAll(string jsonData)
     {
+        var parsed = JObject.Parse(jsonData);
+
+        if (!WriteJsonText(jsonData))
+            return;
+
         lock (_jsonData)
         {
-            _jsonData = JObject.Parse(jsonData);
+            _jsonData = parsed;
         }
-
-        WriteJsonText(jsonData);
     }
 
     public void Reload()
@@ -377,6 +380,13 @@ public class DataStore : IDataStore
     {
         var pathWithConfiguredCase = _convertPathToCorrectCamelCase(path);
 
+        List<T> ReadCollection(JObject json) =>
+            json.Property(pathWithConfiguredCase, StringComparison.OrdinalIgnoreCase)?.Value
+                .Children()
+                .Select(e => readConvert(e))
+                .ToList()
+            ?? new List<T>();
+
         var data = new Lazy<List<T>>(() =>
         {
             lock (_jsonData)
@@ -390,16 +400,48 @@ public class DataStore : IDataStore
                 // Match case-insensitively: in camelCase mode the lookup path is camelCased
                 // (e.g. "user") but a file authored elsewhere may store the key as "User".
                 // A case-sensitive miss would incorrectly read the collection as empty.
-                return _jsonData.Property(pathWithConfiguredCase, StringComparison.OrdinalIgnoreCase)?.Value
-                       .Children()
-                       .Select(e => readConvert(e))
-                       .ToList()
-                    ?? new List<T>();
+                return ReadCollection(_jsonData);
             }
         });
 
+        void SyncCollectionFromCache()
+        {
+            if (_useBackgroundCommitThread || !data.IsValueCreated)
+                return;
+
+            List<T> restored;
+            lock (_jsonData)
+            {
+                restored = ReadCollection(_jsonData);
+            }
+
+            lock (data.Value)
+            {
+                data.Value.Clear();
+                data.Value.AddRange(restored);
+            }
+        }
+
+        async Task<bool> CommitCollection(string sender, Func<List<T>, bool> dataToUpdate, bool isOperationAsync)
+        {
+            try
+            {
+                var committed = await Commit(sender, dataToUpdate, isOperationAsync, readConvert).ConfigureAwait(false);
+
+                if (!committed)
+                    SyncCollectionFromCache();
+
+                return committed;
+            }
+            catch
+            {
+                SyncCollectionFromCache();
+                throw;
+            }
+        }
+
         return new DocumentCollection<T>(
-            (sender, dataToUpdate, isOperationAsync) => Commit(sender, dataToUpdate, isOperationAsync, readConvert),
+            CommitCollection,
             data,
             pathWithConfiguredCase,
             _keyProperty,

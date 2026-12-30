@@ -203,7 +203,7 @@ public class JsonStorageTests
     }
 
     [Fact]
-    public void NestedInlineCommit_ThrowsInvalidOperationException()
+    public async Task NestedInlineCommit_ThrowsInvalidOperationException()
     {
         var storage = new InMemoryJsonStorage();
 
@@ -211,16 +211,61 @@ public class JsonStorageTests
         var users = store.GetCollection<User>();
         Assert.True(users.InsertOne(new User { Id = 1, Name = "Phil", Age = 40 }));
 
-        Assert.Throws<InvalidOperationException>(() =>
-            users.UpdateOne(
+        // UpdateOneAsync runs the predicate twice on the local collection before calling _commit;
+        // trigger the nested write on the third call, which runs inside CommitInline.
+        var predicateCalls = 0;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            users.UpdateOneAsync(
                 e =>
                 {
-                    store.InsertItem("nested", 1);
+                    predicateCalls++;
+                    if (predicateCalls == 3)
+                        store.InsertItemAsync("nested", 1).GetAwaiter().GetResult();
                     return e.Id == 1;
                 },
                 new User { Id = 1, Name = "Phillip", Age = 41 }));
 
         Assert.Equal("Phil", users.AsQueryable().Single(e => e.Id == 1).Name);
+        Assert.Equal("Phil", store.GetCollection<User>().AsQueryable().Single(e => e.Id == 1).Name);
         Assert.Throws<KeyNotFoundException>(() => store.GetItem<int>("nested"));
+
+        var stored = JObject.Parse(storage.Read());
+        Assert.Equal("Phil", stored["user"][0].Value<string>("name"));
+        Assert.Null(stored["nested"]);
+
+        // A later ordinary commit must still succeed after the rejected nested commit.
+        Assert.True(store.InsertItem("after", 2));
+        Assert.Equal(2, store.GetItem<int>("after"));
+    }
+
+    [Fact]
+    public void NestedInlineCommit_SyncApi_WrapsInvalidOperationException()
+    {
+        var storage = new InMemoryJsonStorage();
+
+        using var store = new DataStore(storage);
+        var users = store.GetCollection<User>();
+        Assert.True(users.InsertOne(new User { Id = 1, Name = "Phil", Age = 40 }));
+
+        var predicateCalls = 0;
+
+        var ex = Assert.Throws<AggregateException>(() =>
+            users.UpdateOne(
+                e =>
+                {
+                    predicateCalls++;
+                    if (predicateCalls == 3)
+                        store.InsertItem("nested", 1);
+                    return e.Id == 1;
+                },
+                new User { Id = 1, Name = "Phillip", Age = 41 }));
+
+        Assert.IsType<InvalidOperationException>(ex.Flatten().InnerException);
+        Assert.Equal("Phil", users.AsQueryable().Single(e => e.Id == 1).Name);
+        Assert.Throws<KeyNotFoundException>(() => store.GetItem<int>("nested"));
+
+        Assert.True(store.InsertItem("after", 2));
+        Assert.Equal(2, store.GetItem<int>("after"));
     }
 }

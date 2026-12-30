@@ -72,7 +72,7 @@ public class JsonStorageReviewFixTests
     }
 
     [Fact]
-    public async Task NestedInlineCommit_FromPredicate_IsNotOverwrittenByOuterCommit()
+    public async Task NestedInlineCommit_FromPredicate_FaultsWithInvalidOperationException()
     {
         var storage = new InMemoryJsonStorage();
 
@@ -94,13 +94,46 @@ public class JsonStorageReviewFixTests
         Assert.True(collection.UpdateOne(Predicate, new { Name = "Phillip" }));
 
         Assert.NotNull(nestedTask);
-        Assert.True(await nestedTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => nestedTask.WaitAsync(TimeSpan.FromSeconds(5)));
 
-        Assert.Equal(1, store.GetItem<int>("audit"));
+        Assert.Throws<KeyNotFoundException>(() => store.GetItem<int>("audit"));
         Assert.Equal("Phillip", collection.AsQueryable().First().Name);
 
         var stored = JObject.Parse(storage.Read());
-        Assert.Equal(1, stored.Value<int>("audit"));
+        Assert.Null(stored["audit"]);
+
+        Assert.True(store.InsertItem("after", 2));
+        Assert.Equal(2, store.GetItem<int>("after"));
+    }
+
+    [Fact]
+    public void UpdateAll_FailedWrite_DoesNotPublishRejectedValueToCache()
+    {
+        var storage = new ControllableStorage("{\"existing\":1}") { FailWrites = true };
+
+        using var store = new DataStore(storage);
+
+        store.UpdateAll("{\"rejected\":2}");
+
+        Assert.Equal(1, store.GetItem<int>("existing"));
+        Assert.Throws<KeyNotFoundException>(() => store.GetItem<int>("rejected"));
+        Assert.Null(JObject.Parse(storage.Value)["rejected"]);
+    }
+
+    [Fact]
+    public void FailedCollectionWrite_RestoresExistingCollectionHandle()
+    {
+        var storage = new ControllableStorage("{}");
+
+        using var store = new DataStore(storage);
+        var users = store.GetCollection<User>();
+        Assert.True(users.InsertOne(new User { Id = 1, Name = "Phil" }));
+
+        storage.FailWrites = true;
+
+        Assert.False(users.InsertOne(new User { Id = 2, Name = "Unsaved" }));
+        Assert.Single(users.AsQueryable());
+        Assert.Equal("Phil", users.AsQueryable().Single().Name);
     }
 
     [Fact]
